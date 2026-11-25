@@ -13,6 +13,7 @@
 - [統一錯誤處理](./docs/learning/error-handling.md) — 四個錯誤出口、收斂形狀、選項註冊順序坑、與 Node 版對照 — 11-15
 - [模型檔託管](./docs/learning/static-files.md) — 白名單路由、ContentRootPath、檔案複製與回應標頭 — 11-16
 - [.NET 專案設定：csproj 與建置](./docs/learning/dotnet-project.md) — package.json 對照、檔案分類、複製規則、增量建置 — 11-16
+- [Docker 容器化](./docs/learning/docker.md) — 解決什麼問題、心智模型、建置輸出讀法、兩階段建置、埠映射、環境變數注入、操作流程、排查、指令字典 — 11-25
 
 ## 本檔主題
 
@@ -21,6 +22,7 @@
 - 認證與授權（JWT、HS256、claim、MapInboundClaims） — 11-14
 - 啟動設定與 CORS（PORT 讀取、啟動期檢查、政策白名單制） — 11-18
 - OpenAPI 文件產生（document／operation 轉換器分工、規格快照） — 11-19
+- 容器化與 Docker 映像（解決什麼問題、心智模型、兩階段建置、埠映射、忽略清單、閱讀順序） — 11-25
 
 ## 本檔小主題
 
@@ -43,6 +45,26 @@
 ### 認證與授權
 
 登入流程：`POST /auth/login` 用 `FixedTimeEquals` 比對管理員密碼，通過就簽一張 HS256 的 JWT（payload 只有 `role: admin`，15 分鐘有效）；之後的寫入請求帶 `Authorization: Bearer <token>`，由 `UseAuthentication` 驗簽、`UseAuthorization` 執行 `[Authorize(Roles = "admin")]`。`MapInboundClaims` 必須關掉，否則框架會把 `role` 改名，角色就比不到了；`ClockSkew` 設 0，與 Node 版的過期判斷一致。各概念的完整說明見主題檔 [JWT 登入與授權](./docs/learning/auth.md)。
+
+## 2026-11-25 — 容器化與 Docker 映像
+
+- 問：Dockerfile 為什麼要寫兩個 `FROM`（第一階段 SDK、第二階段 runtime），只用一個不行嗎？
+
+  答：編譯需要 SDK（編譯器、MSBuild、NuGet 工具鏈），執行只需要 runtime，兩者大小差一個量級，而執行期完全用不到編譯器。`AS build` 只是替第一階段取名，第二階段用 `COPY --from=build /app/publish .` 只取走發佈輸出，原始碼與工具鏈都不留在最終映像（實測 370 MB）。Node 對照：把 `npm run build` 的 `dist/` 與 production 相依放進執行環境，而不是整個專案連同 TypeScript 編譯器一起上線。代價是每次建置都要先跑完整 publish，因此 `COPY csproj` 與 `restore` 排在最前面，讓套件層命中快取。
+
+- 問：容器內為什麼是 8080、外面卻是 3000？`ENV PORT=8080`、`EXPOSE 8080`、`docker run -p 3000:8080` 這三個數字各管什麼？
+
+  答：三者分屬不同層。`ENV PORT=8080` 是給應用程式讀的環境變數，`Program.cs` 以它呼叫 `UseUrls("http://0.0.0.0:8080")`，決定程式在容器內聽哪個埠。`EXPOSE 8080` 只是寫進映像的宣告，不會開通任何連線，`-p` 也不依賴它。`docker run -p 3000:8080` 是執行時建立的埠映射，把宿主機的 3000 轉給容器的 8080，外部才連得到。容器內選 8080 是因為部署平台會注入自己的 `PORT`，映像內的數字只是直接執行時的預設；對外仍映射 3000，讓前端 `VITE_API_BASE_URL` 的預設值與本機 `dotnet run` 一致。
+
+- 問：專案已經有 `.gitignore`，為什麼還需要 `.dockerignore`？
+
+  答：兩份清單給不同工具讀：`.gitignore` 決定哪些檔案不進版控，`.dockerignore` 決定 `docker build` 的 build context（送進建置程序的目錄範圍）要排除哪些。實際後果有兩個。一是 `bin/`、`obj/`：那是宿主機（Windows）的編譯產物，被 `COPY . .` 帶進 Linux 容器會與容器內重新編譯的產物並存。二是機密：映像由一層層不可變的圖層疊成，`.env` 一旦被複製進某一層，之後在下一層刪掉也取不回來，所以 `.env*` 必須在建置期就排除、只在執行期以 `--env-file` 或平台環境變數注入。
+
+- 問：第一次接觸 Docker，`docker.md` 要按什麼順序讀？
+
+  答：先讀「解決什麼問題」與「心智模型」兩節，知道映像、容器、圖層是什麼；再做「前置檢查」與「照做一輪」（`version` → `build` → 建 `.env.docker` → `run` → 四條驗證 → `logs` → `exec` → 清除），每步都有預期結果可對照。出錯時翻「出錯時怎麼查」按症狀選入口。之後把 `docker.md` 當字典用：Dockerfile 逐段說明、環境變數表、指令字典。
+
+心智模型、建置輸出讀法、逐段說明、排查流程、指令字典與常見坑見 [Docker 容器化](./docs/learning/docker.md)。
 
 ## 2026-11-19 — OpenAPI 文件產生與規格快照
 

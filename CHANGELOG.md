@@ -2,6 +2,40 @@
 
 依日期記錄後端的變更與設計決策。
 
+## 2026-11-25 — 容器化（multi-stage Dockerfile、本機容器驗證與 Docker 學習文件）
+
+**背景**
+- Phase 5 的「部署到雲端」需要一個可重現的執行環境：目前 .NET 版本與系統相依只存在於部署平台的建置環境，換平台或官方映像更新就可能跑出不同結果。
+- 本機開發用 `dotnet run` 走 `launchSettings.json`（Development），與正式環境（Production、環境變數注入）差異大。容器讓正式環境的啟動方式可在本機重現（本機 3000 對應容器內 8080）。
+
+**變更**
+- 新增 `Dockerfile`：兩階段建置。第一階段 `mcr.microsoft.com/dotnet/sdk:10.0`（`WORKDIR /src` → `COPY ["Web3D.Backend.csproj", "./"]` → `dotnet restore` → `COPY . .` → `dotnet publish -c Release -o /app/publish --no-restore`）；第二階段 `mcr.microsoft.com/dotnet/aspnet:10.0`（`COPY --from=build /app/publish .`、`ENV ASPNETCORE_ENVIRONMENT=Production`、`ENV PORT=8080`、`EXPOSE 8080`、`ENTRYPOINT ["dotnet", "Web3D.Backend.dll"]`）。
+- 新增 `.dockerignore`：排除 `.git/`、`.vs/`、`**/bin/`、`**/obj/`、`**/TestResults/`、`*.user`、`*.suo`、`.env*`（保留 `!.env.example` 例外，但目前沒有範例檔）、`*.log`。
+- 新增 `.env.docker`（本機容器用）：`PORT=8080`、`ADMIN_PASSWORD`、`JWT_SECRET`、`ConnectionStrings__DefaultConnection`（`Host=host.docker.internal`）、`CORS_ORIGIN`。此檔由 `.gitignore` 的 `.env.*` 涵蓋，不進版控。
+- `README.md`：Tech Stack 補 Docker；新增 Docker 段（建置、啟動、驗證、清除指令與環境變數清單）；Project Structure 補 `Dockerfile`、`.dockerignore`、`docs/learning/docker.md`。
+- 新增 `docs/learning/docker.md`：先說明 Docker 解決什麼問題，再建立映像、容器、圖層的心智模型；`docker build` 輸出讀法、前置檢查、Dockerfile 逐段說明（含寫錯對照）、快取示範、build context、埠路徑圖、`0.0.0.0` 與 `localhost` 的差別、五個環境變數逐個說明與 `.env.docker` 範本、優先序、一輪完整操作流程、排查方法、14 條指令字典、常見坑與 `compose` 定位。
+- 驗證（以 README 同一條指令執行，僅把標籤與容器名加上 `doccheck` 後綴、對外埠改 3001，避免覆蓋既有 `latest` 映像與 3000 埠上的容器）：`docker build -t web3d-backend:doccheck .` 成功（結尾 `naming to ... done`），映像 370 MB；`docker run -d --name web3d-backend-doccheck -p 3001:8080 --env-file .env.docker web3d-backend:doccheck` 後容器 `Up`；`GET /health` 200 `{"status":"ok"}`、`GET /health/db` 200（`durationMs` 實測 131 與 526，暖機狀態不同）、`GET /assets` 200 且回 2 筆、`GET /models/materials-variants-shoe` 200 且 7,833,592 bytes（表示 glb 已隨 publish 進入映像）；容器內 `id -u` 為 0（root）、`/app/ModelFiles/` 有 glb 與 `ATTRIBUTION.md`、同時有 `bash` 與 `sh`。測試容器與映像已清除（`stop`／`rm`／`rmi`），3001 埠無殘留。
+
+**設計決策**
+- 兩階段建置而非單一映像：SDK 含編譯器、MSBuild 與 NuGet 工具鏈（GB 級），執行只需要 runtime。編譯留在第一階段、第二階段只取發佈輸出，最終映像 370 MB 且不含原始碼；攻擊面與拉取時間都隨之下降。
+- `dotnet restore` 排在 `COPY . .` 之前、publish 加 `--no-restore`：映像逐層建置，指令與輸入沒變就重用上一層。先複製 csproj 再還原，日常改 `.cs` 時套件層仍命中快取；若一開始就全複製，任何一行程式碼改動都會讓還原重跑。
+- 容器內固定 8080、對外映射 3000：`Program.cs` 以 `PORT` 覆寫監聽埠，部署平台會注入自己的值，映像內的值只是直接執行容器時的預設。對外仍用 3000，讓前端 `VITE_API_BASE_URL` 的預設值與本機 `dotnet run` 都不必改。
+- `.dockerignore` 與 `.gitignore` 分開維護：前者決定 build context（送進建置程序的目錄範圍），後者只管版控。`bin/`、`obj/` 是宿主機（Windows）的編譯產物，被 `COPY . .` 帶進 Linux 容器會與容器內重新編譯的產物並存；`.env*` 進映像層後刪不掉，因此機密只在執行期注入。
+- `ASPNETCORE_ENVIRONMENT=Production` 寫進映像：`app.MapOpenApi()` 只在 Development 掛載，正式映像因此不提供 `/openapi`。
+- `ENTRYPOINT` 用 JSON 陣列（exec form）而非字串形式：不經 `/bin/sh` 轉手，`docker stop` 的訊號能直接傳到 `dotnet` 程序，才走正常收尾。
+- 環境變數以 `--env-file` 注入而非寫進 Dockerfile：寫進映像的機密等於進了任何拿到映像的人手上；`.env.docker` 不進版控，本機與部署平台各給自己的一份。
+- 學習內容另開 `docs/learning/docker.md` 而非塞進 CHANGELOG：映像、容器、圖層、build context 互相關聯且日後會持續累積（例如接上 CI、加 `HEALTHCHECK`），屬跨日大主題；CHANGELOG 只留當天的變更與理由。
+
+**學習筆記**
+- 4 則，見 [LEARNING.md](./LEARNING.md) 的 2026-11-25 段（兩階段建置、容器埠映射的三個數字、`.dockerignore` 與 `.gitignore` 的分工、新手閱讀順序）。心智模型、逐段說明、指令字典、排查流程與常見坑寫入 [docs/learning/docker.md](./docs/learning/docker.md)。
+
+**已知限制 / 後續**
+- `.env.docker` 不進版控：新環境按 `docs/learning/docker.md` 環境變數一節的範本自行建立（五個變數、值來源與優先序都在該節）；README 的 Docker 段只留操作步驟。
+- 容器啟動時 stderr 印出兩行 `Cannot load library libgssapi_krb5.so.2` 與 `libgssapi_krb5.so.2: cannot open shared object file`：Npgsql 嘗試載入 Kerberos 支援，`aspnet:10.0` 映像未含該函式庫。連線本身不受影響（`/health/db` 回 200）；要消除需在 final 階段安裝 `libgssapi-krb5-2`，屬 Dockerfile 變更。
+- 映像以 root 執行（Dockerfile 沒有 `USER` 指令）、未設 `HEALTHCHECK`、基底映像用浮動標籤 `10.0`（非 digest）：要等部署流程定案再補。
+- `PUT /assets/{id}` 仍未在容器內以管理者 token 端到端驗過（沿用 2026-11-18 則的缺口）。
+- 尚未實際部署到 Render（Phase 5 第三項維持未勾選）。
+
 ## 2026-11-19 — 開發環境 OpenAPI 文件、JWT 標註與 .http 呼叫樣板
 
 **背景**

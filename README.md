@@ -25,6 +25,7 @@ PostgreSQL
 - PostgreSQL
 - JWT（HS256）
 - OpenAPI（開發環境掛載 `/openapi/v1.json`，正式環境不掛）
+- Docker（兩階段建置；最終映像不含 SDK，約 370 MB）
 
 資料表結構由手寫 SQL migration 管理，EF Core 負責資料讀寫。
 Migration 與 Node.js 版共用同一批 SQL，目前由 Node.js 版執行（C# 版不跑 migration）。
@@ -141,6 +142,8 @@ Web3D.Backend/
 ├── Program.cs                         DI 註冊與 middleware 設定
 ├── appsettings.json                   非機密設定（連線字串留空，由 user-secrets 補）
 ├── Properties/launchSettings.json     本機啟動參數（埠 3000）
+├── Dockerfile                         兩階段建置（SDK 編譯 → runtime 執行）
+├── .dockerignore                      建置時排除的檔案（bin、obj、.env*）
 ├── docs/openapi.json                 開發環境匯出的 API 規格快照（OpenAPI 3.1.1）
 └── docs/learning/                    筆記：architecture（架構總覽）
                                         ＋csharp-basics（C# 與 TS 對照）
@@ -151,6 +154,7 @@ Web3D.Backend/
                                         ＋error-handling（四個錯誤出口、與 Node 版對照）
                                         ＋static-files（模型檔託管、回應標頭）
                                         ＋dotnet-project（csproj 與建置）
+                                        ＋docker（容器化、指令、常見坑）
 ```
 
 ## 共用且不可變動的部分
@@ -172,6 +176,34 @@ C# 版與 Node.js 版是同一套系統的兩個實作，以下項目共用、�
 - **設定來源**：`dotnet user-secrets`，不讀取 `.env`；部署仍由平台環境變數提供。
 - **埠**：沿用 `3000`，與前端 `VITE_API_BASE_URL` 的預設值一致（與 Node.js 版同埠，兩版不可同時啟動；要對照驗證時先後啟動即可；部署平台以 `PORT` 環境變數覆寫）。
 - **認證**：驗請求的 token 用 `JwtBearer`，簽登入 token 用 `System.IdentityModel.Tokens.Jwt`（HS256、claim 名 `role` 與 Node 版一致）。
+
+## Docker
+
+容器化讓執行環境隨程式碼一同進版控：映像以兩階段建置（`dotnet/sdk:10.0` 編譯、`dotnet/aspnet:10.0` 執行），最終映像約 370 MB，不含編譯器與原始碼。工作目錄一律是 `Web3D.Backend/`（build context 與 `.env.docker` 都在這）。
+
+```bash
+# 1. 建置映像（不帶 -f，預設找 context 根目錄的 Dockerfile）
+docker build -t web3d-backend .
+
+# 2. 準備環境變數檔（不進版控，.gitignore 的 .env.* 已排除）
+#    需要的變數：PORT、ADMIN_PASSWORD、JWT_SECRET、ConnectionStrings__DefaultConnection、CORS_ORIGIN
+#    連到宿主機的資料庫時 Host 用 host.docker.internal（容器內的 localhost 是容器自己；
+#    Linux 主機需另外加 --add-host=host.docker.internal:host-gateway）
+
+# 3. 啟動容器（對外 3000 對應容器內 8080）
+docker run -d --name web3d-backend -p 3000:8080 --env-file .env.docker web3d-backend
+
+# 4. 驗證
+curl.exe http://localhost:3000/health     # {"status":"ok"}
+docker logs --tail 20 web3d-backend        # Hosting environment: Production
+
+# 5. 停止與清除（--name 不能重複，舊容器要先刪）
+docker stop web3d-backend; docker rm web3d-backend
+```
+
+映像內固定 `ASPNETCORE_ENVIRONMENT=Production`（正式映像不提供 `/openapi`），機密一律由 `--env-file` 或部署平台的環境變數注入，不寫進映像。
+部署平台的 `PORT` 會覆寫映像內的 8080，應用程式本來就以 `PORT` 決定監聽埠。
+詳細的名詞對照、逐段說明與指令解說見 [docs/learning/docker.md](./docs/learning/docker.md)。
 
 ## Development
 
@@ -201,6 +233,7 @@ ASP.NET Core 以雙底線表示巢狀 key）提供，名字與 Node.js 版的 `D
 連線設定（寫死在程式碼、不要求各環境連線字串自帶，本機與 Render 相同）：
 建立連線逾時 15 秒（Neon 喚醒用）、單一 SQL 5 秒、程序連線池上限 5、閒置 30 秒起回收。
 
+也可以改用容器執行，指令與環境變數見 [Docker](#docker) 段。
 ## Non-goals
 
 - `POST` / `DELETE /assets`：App 本身不新增、也不刪除資產

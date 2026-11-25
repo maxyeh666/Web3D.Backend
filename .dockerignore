@@ -1,0 +1,22 @@
+# Git
+.git/
+
+# IDE
+.vs/
+
+# Build output
+**/bin/
+**/obj/
+**/TestResults/
+
+# User-specific files
+*.user
+*.suo
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Logs
+*.log
