@@ -2,6 +2,41 @@
 
 依日期記錄後端的變更與設計決策。
 
+## 2026-11-28 — Render 部署上線（Docker 映像、正式環境變數、線上端點驗證）
+
+**背景**
+- 11-25 只做到容器化：`Dockerfile` 建得出映像、本機容器驗得過，但正式環境的啟動方式（Render 平台注入環境變數、雲端網路、閒置休眠）從未在真實平台驗過。Phase 5 的「部署到雲端」仍是未勾選。
+- 線上服務一直是 Node 版；C# 版上線後，demo 要切到哪一版、兩版要不要共存，需要一次寫清楚，避免「兩個後端都活著、文件只提一個」。
+
+**變更**
+- Render 新增 Web Service，以本 repo 的 `Dockerfile` 建置 Docker 映像並部署，線上網址 `https://web3d-backend.onrender.com`。
+- 正式環境變數只由 Render 平台注入（`PORT`、`ADMIN_PASSWORD`、`JWT_SECRET`、`ConnectionStrings__DefaultConnection`、`CORS_ORIGIN`，後者只放 demo 來源）；與 Node 版共用同一顆雲端資料庫，migration 仍只由 Node 版執行。
+- `README.md`：Tech Stack 補 Render 以本映像部署；Phase 5 三項改勾選（部署、前端指向本服務、兩版對照）；新增 `Deploy` 段（線上網址、環境變數表、更新流程、休眠說明、6 條部署後驗證）；Related Project 補線上服務與 demo 指向。
+- 前端同日改以手動 workflow 選擇後端並選 `csharp` 部署（屬前端 repo 的變更，見前端 CHANGELOG 同日則）；GitHub Pages 線上 bundle 已內含本服務網址。
+- Render 設定 Health Check Path 為 `/health`（5 秒內回 200 才算通過、刻意不查資料庫）：部署時新實例通過檢查才開始收流量，未通過則該次部署取消、舊版繼續服務。
+- 驗證（2026-11-28 對線上服務實測）：`GET /health` 200 `{"status":"ok"}`；`GET /health/db` 200（`connected: true`，`durationMs` 216）；`GET /assets` 200 且回 2 筆；`GET /assets/2` 200（`modelKey` 為 `materials-variants-shoe`）；`GET /models/materials-variants-shoe` 以 Range 取首位元組回 206（`bytes 0-0/7833592`、`model/gltf-binary`、`max-age=3600`）；CORS preflight（Origin 為 demo 站、方法 PUT）回 204 且帶正確標頭；無 token 的 `PUT /assets/2` 回 401 `UNAUTHORIZED`；`/assets/999` 回 404 `ASSET_NOT_FOUND`；未知路由回 404 `ROUTE_NOT_FOUND`。以上不含 `PUT` 實際寫入（管理者密碼不進驗證流程，寫入由使用者以線上 demo 實測確認：改色後 Save、重新載入仍保留；同日追加冷啟動量測（單一請求計時，兩服務各兩輪、每輪都等滿 15 分鐘閒置）：平台喚醒 14.6–22.4 秒，C# 行程內首次查詢暖機約 7.4 秒，訪客首屏 21.5／24.3 秒，平台喚醒與行程內暖機的時間因此得以分離（見 README Deploy 段與 deploy.md 的三段時間）。
+
+**設計決策**
+- 部署用 Docker 映像而非平台 native runtime：11-25 的容器驗證（同一 Dockerfile 建出同一份映像）可直接沿用，本地 `docker run` 與 Render 只有 `--env-file` 換成平台環境變數的差別，環境差異面最小。
+- 兩版共用同一顆資料庫、migration 仍只由 Node 版執行：資料庫結構是兩版共用的契約（見 README「共用且不可變動的部分」）；若 C# 版也跑 migration，兩套工具會互相覆蓋，兩版必須一起改、一起上線的成本反而上升。
+- `PORT` 由 Render 注入覆寫映像內的 8080：`Program.cs` 以 `PORT` 決定監聽位址，映像內的值只是直接執行容器時的預設；對外埠與前端預設值（3000）不因此改動。
+- `CORS_ORIGIN` 只放 demo 來源：資產寫入需管理者 token，但讀取是公開的；來源白名單限縮到實際呼叫端，開發時的本機來源由平台另外設定而不進文件。
+- demo 切換做成手動可選（前端 `workflow_dispatch` 選 `node`／`csharp`），不直接改死網址：切錯或新版出問題時，重跑一次 workflow 即可回退；`push main` 的自動部署仍維持 node，不因合併而意外切換正式站。
+- 驗證清單放 README 而不是只留 CHANGELOG：部署後驗證是每次都要重跑的操作步驟，屬於「怎麼做」；CHANGELOG 只留這次的實測結果（「發生了什麼」）。
+
+**學習筆記**
+- 3 則，見 [LEARNING.md](./LEARNING.md) 的 2026-11-28 段（Render 部署為何是「平台注入環境變數＋健康檢查＋休眠」三件事、機密為何不進映像、冷啟動為何由前端逾時與重試涵蓋）。
+- 部署流程的完整說明另開主題檔，見 [Render 部署](./docs/learning/deploy.md)；`LEARNING.md` 大主題索引與 `README.md` 專案結構同步新增該檔。
+
+**已知限制 / 後續**
+- 冷啟動已於 2026-11-28 實測（單一請求計時，兩服務各兩輪）：平台喚醒 14.6–22.4 秒、與語言無關，C# 冷啟後第一筆查詢另有約 7.4 秒行程內暖機（Node 約 0.3 秒），訪客首屏（`GET /assets`）21.5／24.3 秒；65 秒逾時以 Render 官方最壞情況留餘裕，餘裕足夠。樣本仍少、受平台負載影響；11-01 的 50–52 秒（Node 單次量測）今日未複現。
+- 映像仍以 root 執行、未設 `HEALTHCHECK`、基底映像為浮動標籤 `10.0`（沿用 11-25 則的缺口；部署流程已定案，改列為可執行待辦）。
+- 容器啟動時 `libgssapi_krb5.so.2` 載入失敗的 stderr 雜訊（11-25 則）是否在 Render 上重現，尚未確認；要消除仍需在 final 階段安裝 `libgssapi-krb5-2`，屬 Dockerfile 變更。
+- 無部署後自動驗證：Render 的 Health Check Path 已設為 `/health`（新實例通過檢查才切流量、連續失敗 60 秒自動重啟），但它只確認服務能回應 2xx，不驗證資料庫與 API 契約；上述 6 條仍為手動執行。
+- C# 冷啟後第一筆查詢另有約 7.4 秒行程內暖機（即時編譯＋EF Core 首次查詢編譯，資料庫已暖時仍發生）：可用 `PublishReadyToRun` 預先編譯或啟動後背景預熱縮短，效益未實測，本次未做。
+- `docs/openapi.json` 仍是 11-19 的本機匯出快照；部署未改變 API 契約，無需重新匯出。
+
+
 ## 2026-11-25 — 容器化（multi-stage Dockerfile、本機容器驗證與 Docker 學習文件）
 
 **背景**
@@ -39,7 +74,7 @@
 ## 2026-11-19 — 開發環境 OpenAPI 文件、JWT 標註與 .http 呼叫樣板
 
 **背景**
-- Node 版與 backlog 先前都決議不做 OpenAPI：呼叫端只有自家前端，README 的端點表格已足夠描述契約，多一份規格就是多一份要同步的維護成本（見 Node 版 CHANGELOG 設計決策）。
+- Node 版與本專案先前都決議不做 OpenAPI：呼叫端只有自家前端，README 的端點表格已足夠描述契約，多一份規格就是多一份要同步的維護成本（見 Node 版 CHANGELOG 設計決策）。
 - C# 版的起點不同：`Microsoft.AspNetCore.OpenApi` 本來就是專案相依套件，`Program.cs` 早有 dev-only 的 `app.MapOpenApi()`（正式環境不掛），缺的只是文件裡「哪些端點要帶 JWT」。
 - Phase 5 第一項「用 `.http` 對 C# 與 Node.js 兩版各驗一輪」缺可執行的呼叫樣板。
 
@@ -112,7 +147,7 @@
 - 嚴格版替代方案（`WithMethods`／`WithHeaders` 明列）未採用，見設計決策；日後若要收緊，先確認前端送出的標頭清單。
 - 政策名稱 `"Frontend"` 字串在 `AddPolicy` 與 `UseCors` 各出現一次，打錯會在第一次請求時才拋；常數化留待下次動該段時處理。
 - 200 回應與標頭已以實際請求確認（見變更段）；`PUT /assets/{id}` 的端到端寫入（帶 token、寫 DB，涵蓋 `NormalizeConfig` 的補 `model`、三鍵過濾、`updatedAt` 推進）尚未以 C# 版執行，留待 Phase 5 前端指向本服務時驗。
-- `id` 超過 BIGINT 範圍：C# 版先擋回 400（刻意較嚴，註解已說明），Node 版會送進 DB 變 500；統一方向是修 Node（加 BIGINT 上限檢查），記為 backlog。
+- `id` 超過 BIGINT 範圍：C# 版先擋回 400（刻意較嚴，註解已說明），Node 版會送進 DB 變 500；統一方向是修 Node（加 BIGINT 上限檢查），目前未修。
 - PUT 為先 SELECT 再 UPDATE（兩次往返）：中間若該列被刪除會回 500 而非 404；單管理員寫入情境不會發生，不改。
 - 數字格式極細微差異：`75.0` Node 回 `75`、C# 回 `75.0`；前端 `JSON.parse` 後等值，不處理。
 - 池上限未精確驗證：20 併發 `/health/db` 全部 200 只證明「不報錯」，沒證明上限真是 5；併發 5 個請求本來就會排隊，`Test plan` 無法從回應時間反推出池大小。要精確需壓到 `max_connections` 或觀察 `pg_stat_activity`，成本不划算，記為已知限制，部署後若連線數異常再驗。

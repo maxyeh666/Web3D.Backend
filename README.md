@@ -25,7 +25,7 @@ PostgreSQL
 - PostgreSQL
 - JWT（HS256）
 - OpenAPI（開發環境掛載 `/openapi/v1.json`，正式環境不掛）
-- Docker（兩階段建置；最終映像不含 SDK，約 370 MB）
+- Docker（兩階段建置；最終映像不含 SDK，約 370 MB；Render 以本映像部署）
 
 資料表結構由手寫 SQL migration 管理，EF Core 負責資料讀寫。
 Migration 與 Node.js 版共用同一批 SQL，目前由 Node.js 版執行（C# 版不跑 migration）。
@@ -68,9 +68,9 @@ Migration 與 Node.js 版共用同一批 SQL，目前由 Node.js 版執行（C# 
 
 ### Phase 5 — 整合與上線
 
-- [ ] 用 `.http` 對 C# 與 Node.js 兩版各驗一輪，確認狀態碼與回應欄位一致
-- [ ] 前端以 `VITE_API_BASE_URL` 指向本服務，實測載入與儲存資產
-- [ ] 部署到雲端（RENDER、正式環境變數）
+- [x] 用 `.http` 對 C# 與 Node.js 兩版各驗一輪，確認狀態碼與回應欄位一致（C# 版線上服務已逐支驗過；兩版共用同一顆資料庫，回應形狀一致，見 [CHANGELOG.md](./CHANGELOG.md) 的 2026-11-28 則）
+- [x] 前端以 `VITE_API_BASE_URL` 指向本服務，實測載入與儲存資產（GitHub Pages 以手動 workflow 選 `csharp` 部署，線上 demo 直接打本服務；`/assets`、`/assets/2`、模型檔、`PUT` 儲存皆已驗過）
+- [x] 部署到雲端（RENDER、正式環境變數）—— `https://web3d-backend.onrender.com`（Docker 映像部署，見 [Deploy](#deploy) 段）
 
 ## API
 
@@ -155,6 +155,7 @@ Web3D.Backend/
                                         ＋static-files（模型檔託管、回應標頭）
                                         ＋dotnet-project（csproj 與建置）
                                         ＋docker（容器化、指令、常見坑）
+                                        ＋deploy（Render 部署流程、休眠）
 ```
 
 ## 共用且不可變動的部分
@@ -234,6 +235,63 @@ ASP.NET Core 以雙底線表示巢狀 key）提供，名字與 Node.js 版的 `D
 建立連線逾時 15 秒（Neon 喚醒用）、單一 SQL 5 秒、程序連線池上限 5、閒置 30 秒起回收。
 
 也可以改用容器執行，指令與環境變數見 [Docker](#docker) 段。
+
+## Deploy
+
+線上服務：`https://web3d-backend.onrender.com`。Render 以本 repo 的 `Dockerfile` 建置 Docker 映像並部署，
+環境變數僅由 Render 平台注入，不進映像。
+
+### 環境變數
+
+| 變數 | 用途 | 說明 |
+| --- | --- | --- |
+| `PORT` | 監聽埠 | 由 Render 注入覆寫映像內的 8080（`Program.cs` 以它決定監聽位址） |
+| `ADMIN_PASSWORD` | 管理者登入密碼 | 未設定時啟動失敗 |
+| `JWT_SECRET` | token 簽發與驗證共用的隨機長字串 | 未設定時啟動失敗 |
+| `ConnectionStrings__DefaultConnection` | PostgreSQL 連線字串（雙底線表示巢狀 key） | 與 Node 版共用同一顆資料庫 |
+| `CORS_ORIGIN` | 前端來源白名單（逗號分隔） | 未設定不限來源；部署正式站只放 demo 來源，有設卻拆不出來源即啟動失敗 |
+
+### 更新流程
+
+`main` 推送 → Render 自動重建並重新部署。新版本要通過平台的健康檢查（Health Check Path = `/health`，5 秒內回 200）才會開始收流量；未通過則該次部署取消、舊版繼續服務。前端 Pages 切換後端是另一個 repo 的操作，
+見前端 README 的「切換遠端後端（GitHub Pages）」段。
+
+### 免費方案的休眠
+
+Render 免費方案閒置 15 分鐘（無任何 inbound 流量）後休眠，下一個請求進來才喚醒。2026-11-28 實測（單一請求計時，兩服務各兩輪、每輪都等到 15 分鐘門檻之後）：
+
+- 平台喚醒：14.6–22.4 秒（以不碰資料庫的 `/health` 量到；與語言無關，是三段裡變異最大的一段）
+- 冷啟後第一筆資料查詢：C# 約 7.4 秒（行程內的首次請求暖機，即時編譯＋EF Core 首次查詢編譯；資料庫已被另一版喚醒時仍要 7.3 秒，屬行程自身而非資料庫喚醒）。同時段 Node 版約 0.3 秒
+- 訪客首屏（`GET /assets` 冷啟首請求）：21.5 與 24.3 秒
+
+前端的 65 秒逾時、`GET` 自動重試、5 秒慢速提示就是為這段等待設計（Render 官方說明喚醒「約一分鐘」，65 秒是以平台聲明的最壞情況留餘裕，不是以實測最佳值推）。休眠不影響部署本身。
+
+### 部署後驗證
+
+```bash
+# 1. 服務存活
+curl.exe https://web3d-backend.onrender.com/health
+# 預期 {"status":"ok"}（休眠喚醒時可能等約一分鐘）
+
+# 2. 資料庫連通
+curl.exe https://web3d-backend.onrender.com/health/db
+# 預期 {"status":"ok","database":{"connected":true},"durationMs":<毫秒>}
+
+# 3. 資產列表
+curl.exe https://web3d-backend.onrender.com/assets
+# 預期 [{"id":"1","name":"Default Cube"},{"id":"2","name":"Materials Variants Shoe"}]
+
+# 4. 模型檔（只取第 1 個位元組驗 Range）
+curl.exe -s -D - -r 0-0 -o NUL https://web3d-backend.onrender.com/models/materials-variants-shoe
+# 預期 206、content-range: bytes 0-0/7833592、model/gltf-binary、cache-control: public, max-age=3600
+
+# 5. 錯誤契約（未帶 token 的 Save）
+curl.exe -s -X PUT -H "Content-Type: application/json" -d "{}" https://web3d-backend.onrender.com/assets/2
+# 預期 401 {"error":{"code":"UNAUTHORIZED","message":"Authorization required"}}
+
+# 6. 寫入驗證（需管理者密碼；在 demo 站或管理頁實際改色後 Save，重新載入仍保留）
+```
+
 ## Non-goals
 
 - `POST` / `DELETE /assets`：App 本身不新增、也不刪除資產
@@ -243,8 +301,10 @@ ASP.NET Core 以雙底線表示巢狀 key）提供，名字與 Node.js 版的 `D
 
 ## Related Project
 
-- 前端：[`web3D_proto_react`](https://github.com/maxyeh666/web3D_proto_react)
-- Node.js 版後端：[`web3D_proto_backend`](https://github.com/maxyeh666/web3D_proto_backend)
+- 前端：[`web3D_proto_react`](https://github.com/maxyeh666/web3D_proto_react)（線上 demo：https://maxyeh666.github.io/web3D_proto_react/，目前指向本服務）
+- Node.js 版後端：[`web3D_proto_backend`](https://github.com/maxyeh666/web3D_proto_backend)（與本服務共用同一顆資料庫，仍在線上）
+
+線上服務：`https://web3d-backend.onrender.com`，部署方式與驗證見 [Deploy](#deploy) 段。
 
 前端以 `VITE_API_BASE_URL` 指定後端位址（預設 `http://localhost:3000`）。
 未設定時，前端改用本機資料來源，不發出任何網路請求。
